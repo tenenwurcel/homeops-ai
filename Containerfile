@@ -1,4 +1,4 @@
-FROM python:3.12.12-slim-bookworm
+FROM docker.io/library/python:3.12.16-slim-bookworm
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -12,7 +12,7 @@ RUN apt-get update \
     && groupadd --gid 65532 homeops \
     && useradd --uid 65532 --gid 65532 --home-dir /var/lib/homeops-client --create-home --shell /usr/sbin/nologin homeops \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir uv==0.9.30
+RUN pip install --no-cache-dir uv==0.13.15
 
 WORKDIR /app
 COPY README.md pyproject.toml uv.lock ./
