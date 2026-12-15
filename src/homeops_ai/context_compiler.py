@@ -1,6 +1,8 @@
 import json
 import re
+import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +67,8 @@ def _candidate_sections(
                 raise ContextCompilerError(
                     f"section body missing for {row['source_path']} ordinal {section['ordinal']}"
                 )
+            if not body.strip():
+                continue
             candidates.append(
                 {
                     "document_rank": document_rank,
@@ -111,12 +115,52 @@ def compile_context(
     max_sections: int = DEFAULT_MAX_SECTIONS,
     max_chars: int = DEFAULT_MAX_CHARS,
     run_id: str | None = None,
+    known_run_id: str | None = None,
+    known_sections: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     if not question.strip():
         raise ContextCompilerError("question must not be empty")
     if risk_level not in RISK_LEVELS:
         raise ContextCompilerError("risk_level must be normal or risky")
     _validate_budgets(max_documents, max_sections, max_chars)
+
+    known_keys: set[tuple[str, int]] = set()
+    if known_run_id is not None and (
+        not isinstance(known_run_id, str) or not known_run_id.strip()
+    ):
+        raise ContextCompilerError("known_run_id must be a non-empty string")
+    if known_sections is not None:
+        if isinstance(known_sections, (str, bytes)) or not isinstance(
+            known_sections, Sequence
+        ):
+            raise ContextCompilerError("known_sections must be a sequence of strings")
+        if len(known_sections) > 100:
+            raise ContextCompilerError("known_sections must contain at most 100 items")
+        if len(known_sections) > 0 and (
+            known_run_id is None or not known_run_id.strip()
+        ):
+            raise ContextCompilerError("known_sections requires known_run_id")
+        for item in known_sections:
+            if not isinstance(item, str) or item.count(":") != 1:
+                raise ContextCompilerError(
+                    "known_sections items must be '<document_id>:<ordinal>'"
+                )
+            doc_id, ord_str = item.split(":", 1)
+            try:
+                canonical = str(uuid.UUID(doc_id)) == doc_id
+            except ValueError:
+                canonical = False
+            if not canonical:
+                raise ContextCompilerError(
+                    "known_sections document id must be a canonical lowercase UUID"
+                )
+            if not (
+                ord_str.isascii() and ord_str.isdigit() and len(ord_str) <= 9
+            ):
+                raise ContextCompilerError(
+                    "known_sections ordinal must be 1-9 ASCII digits"
+                )
+            known_keys.add((doc_id, int(ord_str)))
 
     retrieval_question = _retrieval_question(question)
     try:
@@ -132,6 +176,10 @@ def compile_context(
     except QueryError as error:
         raise ContextCompilerError(str(error)) from error
 
+    known_matches_build = bool(known_run_id and known_run_id == manifest["run_id"])
+    known_mismatch = bool(known_run_id and known_run_id != manifest["run_id"])
+    held_section_count = 0
+    held_chars_saved = 0
     selected = []
     selected_documents: set[str] = set()
     selected_terms: set[str] = set()
@@ -177,7 +225,11 @@ def compile_context(
         if len(selected) >= max_sections:
             omitted["section-budget"] += 1
             continue
-        if evidence_chars + candidate["char_count"] > max_chars:
+        is_held = known_matches_build and (
+            document_id,
+            candidate["section"]["ordinal"],
+        ) in known_keys
+        if not is_held and evidence_chars + candidate["char_count"] > max_chars:
             omitted["character-budget"] += 1
             continue
         selection_reasons = []
@@ -192,13 +244,18 @@ def compile_context(
         if exact_title_anchor:
             selection_reasons.append("adds exact-title anchor evidence")
         candidate["selection_reasons"] = selection_reasons
+        candidate["held"] = is_held
+        if is_held:
+            held_section_count += 1
+            held_chars_saved += candidate["char_count"]
         selected.append(candidate)
         selected_documents.add(document_id)
         selected_terms.update(matched_terms)
         has_canonical_current_state = (
             has_canonical_current_state or canonical_current_state
         )
-        evidence_chars += candidate["char_count"]
+        if not is_held:
+            evidence_chars += candidate["char_count"]
 
     if not selected:
         raise ContextCompilerError(
@@ -227,17 +284,19 @@ def compile_context(
             if reason not in entry["selection_reasons"]:
                 entry["selection_reasons"].append(reason)
         section = candidate["section"]
-        entry["sections"].append(
-            {
-                "ordinal": section["ordinal"],
-                "heading": section["heading"],
-                "section_score": section["score"],
-                "matched_terms": section["matched_terms"],
-                "selection_reasons": candidate["selection_reasons"],
-                "char_count": candidate["char_count"],
-                "body": candidate["body"],
-            }
-        )
+        section_out = {
+            "ordinal": section["ordinal"],
+            "heading": section["heading"],
+            "section_score": section["score"],
+            "matched_terms": section["matched_terms"],
+            "selection_reasons": candidate["selection_reasons"],
+            "char_count": candidate["char_count"],
+        }
+        if candidate.get("held"):
+            section_out["held"] = True
+        else:
+            section_out["body"] = candidate["body"]
+        entry["sections"].append(section_out)
 
     documents = sorted(by_document.values(), key=lambda item: item["document_rank"])
     warnings = [
@@ -251,22 +310,40 @@ def compile_context(
         )
     if omitted:
         warnings.append("Some ranked evidence was omitted by explicit bundle budgets.")
+    if known_mismatch:
+        warnings.append(
+            f"known_run_id did not match selected build {manifest['run_id']}; "
+            "returned full fresh section bodies."
+        )
 
     known_gaps = []
-    for document in documents:
-        for section in document["sections"]:
-            if (section["heading"] or "").casefold() == "known verification gaps":
-                known_gaps.append(
-                    {
-                        "source_path": document["source_path"],
-                        "ordinal": section["ordinal"],
-                        "body": section["body"],
-                    }
-                )
+    for candidate in selected:
+        if (candidate["section"]["heading"] or "").casefold() == "known verification gaps":
+            gap = {
+                "source_path": candidate["document"]["source_path"],
+                "ordinal": candidate["section"]["ordinal"],
+            }
+            if candidate.get("held"):
+                gap["held"] = True
+            else:
+                gap["body"] = candidate["body"]
+            known_gaps.append(gap)
     if risk_level == "risky" and not known_gaps:
         warnings.append(
             "No task-specific documented verification gap was selected; fresh discovery remains required."
         )
+
+    selection = {
+        "document_count": len(documents),
+        "section_count": len(selected),
+        "evidence_chars": evidence_chars,
+        "retrieved_document_candidates": len(retrieval["rows"]),
+        "retrieved_section_candidates": len(candidates),
+        "omitted": dict(sorted(omitted.items())),
+    }
+    if known_run_id is not None or held_section_count > 0:
+        selection["held_section_count"] = held_section_count
+        selection["held_chars_saved"] = held_chars_saved
 
     return {
         "schema_version": 1,
@@ -301,14 +378,7 @@ def compile_context(
             else "not-required-by-request",
             "known_verification_gaps": known_gaps,
         },
-        "selection": {
-            "document_count": len(documents),
-            "section_count": len(selected),
-            "evidence_chars": evidence_chars,
-            "retrieved_document_candidates": len(retrieval["rows"]),
-            "retrieved_section_candidates": len(candidates),
-            "omitted": dict(sorted(omitted.items())),
-        },
+        "selection": selection,
         "documents": documents,
         "warnings": warnings,
     }

@@ -396,6 +396,8 @@ def _context(client: Any, params: dict[str, str]) -> dict[str, Any]:
         title_score = sum(18 for term in terms if term in title)
         evidence = []
         for section in sections.get(document["document_id"], []):
+            if not (section["body"] or "").strip():
+                continue
             heading = (section["heading"] or "").casefold()
             if heading in LOW_SIGNAL_HEADINGS:
                 continue
@@ -473,6 +475,197 @@ def _context(client: Any, params: dict[str, str]) -> dict[str, Any]:
     )
 
 
+def _bool_param(params: dict[str, str], name: str, default: str) -> str:
+    value = params.get(name, default)
+    if value not in {"true", "false"}:
+        raise QueryError(f"sections {name} must be 'true' or 'false'")
+    return value
+
+
+def _sections_document(client: Any, params: dict[str, str]) -> dict[str, Any]:
+    selectors = [
+        name for name in ("title", "source_path", "document_id") if name in params
+    ]
+    if len(selectors) != 1 or any(not params[name].strip() for name in selectors):
+        raise QueryError(
+            "sections requires exactly one of: title, source_path, document_id"
+        )
+    name = selectors[0]
+    value = params[name]
+    documents = _documents(client)
+    if name == "document_id":
+        try:
+            parsed = uuid.UUID(value)
+        except (ValueError, AttributeError) as error:
+            raise QueryError("sections requires a canonical UUID") from error
+        if str(parsed) != value:
+            raise QueryError("sections requires a canonical UUID")
+        matches = [item for item in documents if item["document_id"] == value]
+    else:
+        matches = [
+            item
+            for item in documents
+            if (item[name] or "").casefold() == value.casefold()
+        ]
+    if len(matches) != 1:
+        raise QueryError(
+            f"expected exactly one document with {name} {value!r}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def _sections_query(client: Any, params: dict[str, str]) -> dict[str, Any]:
+    allowed_keys = {
+        "title",
+        "source_path",
+        "document_id",
+        "heading",
+        "ordinals",
+        "include_body",
+        "include_empty",
+        "max_chars",
+    }
+    unknown = sorted(set(params) - allowed_keys)
+    if unknown:
+        raise QueryError(f"sections received unknown parameters: {unknown}")
+    doc = _sections_document(client, params)
+    include_body =_bool_param(params, "include_body", "true") == "true"
+    include_empty = _bool_param(params, "include_empty", "false") == "true"
+
+    max_chars: int | None = None
+    if "max_chars" in params:
+        try:
+            max_chars = int(params["max_chars"])
+        except ValueError as error:
+            raise QueryError("sections max_chars must be an integer") from error
+        if max_chars < 200:
+            raise QueryError("sections max_chars must be at least 200")
+
+    requested_ordinals: set[int] | None = None
+    if "ordinals" in params:
+        segments = [segment.strip() for segment in params["ordinals"].split(",")]
+        if not segments or not all(
+            segment.isascii() and segment.isdigit() and len(segment) <= 9
+            for segment in segments
+        ):
+            raise QueryError(
+                "sections ordinals must be comma-separated non-negative integers"
+            )
+        requested_ordinals = {int(segment) for segment in segments}
+
+    requested_headings: list[str] | None = None
+    if "heading" in params:
+        requested_headings = [segment.strip() for segment in params["heading"].split("|")]
+        if not requested_headings or not all(requested_headings):
+            raise QueryError("sections heading requires non-empty names separated by |")
+
+    all_sections = sorted(
+        (
+            section
+            for section in _sections(client)
+            if section["document_id"] == doc["document_id"]
+        ),
+        key=lambda section: section["ordinal"],
+    )
+    if requested_ordinals is not None:
+        available = {section["ordinal"] for section in all_sections}
+        if not requested_ordinals <= available:
+            raise QueryError(
+                "sections ordinals not found; available ordinals: "
+                + ", ".join(str(ordinal) for ordinal in sorted(available))
+            )
+        candidates = [s for s in all_sections if s["ordinal"] in requested_ordinals]
+    elif not include_empty:
+        candidates = [s for s in all_sections if (s["body"] or "").strip()]
+    else:
+        candidates = all_sections
+
+    matched = candidates
+    if requested_headings is not None:
+        present = {(s["heading"] or "").strip().casefold() for s in candidates}
+        missing = [h for h in requested_headings if h.casefold() not in present]
+        if missing:
+            available_headings = sorted(
+                {
+                    s["heading"].strip()
+                    for s in all_sections
+                    if (s["heading"] or "").strip() and (s["body"] or "").strip()
+                }
+            )
+            raise QueryError(
+                f"sections heading not found: {missing!r}; available headings: "
+                f"{available_headings!r}"
+            )
+        wanted = {h.casefold() for h in requested_headings}
+        matched = [
+            s for s in candidates if (s["heading"] or "").strip().casefold() in wanted
+        ]
+        if requested_ordinals is not None:
+            excluded = sorted(requested_ordinals - {s["ordinal"] for s in matched})
+            if excluded:
+                raise QueryError(
+                    f"sections ordinals excluded by heading filter: {excluded}"
+                )
+
+    matched_sections = len(matched)
+    needed_chars = sum(len(s["body"] or "") for s in matched)
+    selected = matched
+    omitted_by_max_chars = 0
+    if include_body and max_chars is not None:
+        selected = []
+        total = 0
+        for section in matched:
+            size = len(section["body"] or "")
+            if total + size <= max_chars:
+                selected.append(section)
+                total += size
+        omitted_by_max_chars = matched_sections - len(selected)
+
+    rows = []
+    for section in selected:
+        body = section["body"] or ""
+        row = {
+            "ordinal": section["ordinal"],
+            "heading": section["heading"],
+            "char_count": len(body),
+        }
+        if include_body:
+            row["body"] = body
+        rows.append(row)
+
+    warnings: list[str] = []
+    if doc["status"] in FORBIDDEN_GUIDANCE_STATUSES:
+        warnings.append(
+            f"Requested document has non-current lifecycle status {doc['status']!r}; "
+            "do not treat as current guidance."
+        )
+    summary: dict[str, Any] = {
+        "row_count": len(rows),
+        "matched_sections": matched_sections,
+        "document": {
+            key: doc[key]
+            for key in (
+                "document_id",
+                "source_path",
+                "title",
+                "document_type",
+                "status",
+                "authority",
+            )
+        },
+        "total_chars": sum(row["char_count"] for row in rows) if include_body else 0,
+    }
+    if omitted_by_max_chars > 0:
+        summary["omitted_by_max_chars"] = omitted_by_max_chars
+        summary["needed_chars"] = needed_chars
+        warnings.append(
+            "Some matched sections were omitted by max_chars; raise max_chars to "
+            "needed_chars to avoid partial evidence."
+        )
+    summary["warnings"] = warnings
+    return _result(rows, summary)
+
+
 QUERY_HANDLERS: dict[str, Callable[[Any, dict[str, str]], dict[str, Any]]] = {
     "canonical-current": _canonical_current,
     "context": _context,
@@ -482,6 +675,7 @@ QUERY_HANDLERS: dict[str, Callable[[Any, dict[str, str]], dict[str, Any]]] = {
     "links-to": _links_to,
     "missing-lifecycle": _missing_lifecycle,
     "reachable-from": _reachable_from,
+    "sections": _sections_query,
 }
 
 

@@ -485,26 +485,46 @@ def _clean_params(params: dict[str, Any] | None) -> dict[str, str]:
     return cleaned
 
 
-def _bounded_rows(result: dict[str, Any], max_rows: int) -> dict[str, Any]:
+def _compact_deployment(
+    deployment: dict[str, Any], *, include_freshness: bool = False
+) -> dict[str, Any]:
+    keys = ["deployment_id", "role", "active", "retained"]
+    compact = {key: deployment[key] for key in keys if key in deployment}
+    optional = ["homeops_version", "promoted_at"]
+    if include_freshness:
+        optional += ["source_fingerprint", "build_verified_at"]
+    for key in optional:
+        if key in deployment:
+            compact[key] = deployment[key]
+    return compact
+
+
+def _bounded_rows(
+    result: dict[str, Any], max_rows: int, *, verbose: bool = False
+) -> dict[str, Any]:
     if not 1 <= max_rows <= MAX_MCP_ROWS:
         raise MCPToolError(f"max_rows must be between 1 and {MAX_MCP_ROWS}")
     rows = result.get("rows")
     if not isinstance(rows, list):
         return result
     returned = rows[:max_rows]
+    mcp_meta: dict[str, Any] = {
+        "returned_rows": len(returned),
+        "truncated": len(rows) > len(returned),
+        "max_rows": max_rows,
+    }
+    if verbose:
+        mcp_meta["available_queries"] = query_names()
     return {
         **result,
         "rows": returned,
-        "mcp": {
-            "returned_rows": len(returned),
-            "truncated": len(rows) > len(returned),
-            "max_rows": max_rows,
-            "available_queries": query_names(),
-        },
+        "mcp": mcp_meta,
     }
 
 
-def get_build_status(data_dir: Path, run_id: str | None = None) -> dict[str, Any]:
+def get_build_status(
+    data_dir: Path, run_id: str | None = None, *, verbose: bool = False
+) -> dict[str, Any]:
     with pinned_build_manifest(data_dir, run_id=run_id) as manifest:
         validation_path = (
             data_dir.resolve() / "builds" / manifest["run_id"] / "validation.json"
@@ -514,6 +534,38 @@ def get_build_status(data_dir: Path, run_id: str | None = None) -> dict[str, Any
             import json
 
             validation = json.loads(validation_path.read_text(encoding="utf-8"))
+        if not verbose:
+            state = active_state(data_dir.resolve())
+            return {
+                "schema_version": 2,
+                "compact": True,
+                "run_id": manifest["run_id"],
+                "deployment": _compact_deployment(manifest["_deployment_provenance"]),
+                "active": {
+                    "current": state["current"],
+                    "previous": state.get("previous"),
+                    "promoted_at": state.get("promoted_at"),
+                },
+                "result": manifest["result"],
+                "profile": manifest["profile"],
+                "verified_at": manifest.get("verified_at"),
+                "source_fingerprint": manifest["source_fingerprint"],
+                "counts": manifest["counts"],
+                "validation": (
+                    {
+                        "valid": validation["valid"],
+                        "errors": validation.get("errors", []),
+                    }
+                    if validation is not None
+                    else None
+                ),
+                "available_queries": query_names(),
+                "trust_policy": {
+                    "read_only": True,
+                    "generated_answer": False,
+                    "live_discovery_performed": False,
+                },
+            }
         return {
             "schema_version": 2,
             "run_id": manifest["run_id"],
@@ -544,12 +596,22 @@ def run_stable_query(
     params: dict[str, Any] | None = None,
     run_id: str | None = None,
     max_rows: int = 100,
+    *,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     try:
         result = execute_query(data_dir, name, _clean_params(params), run_id=run_id)
     except QueryError as error:
         raise MCPToolError(str(error)) from error
-    return _bounded_rows(result, max_rows)
+    bounded = _bounded_rows(result, max_rows, verbose=verbose)
+    if not verbose and isinstance(bounded.get("deployment"), dict):
+        bounded = {
+            **bounded,
+            "deployment": _compact_deployment(
+                bounded["deployment"], include_freshness=True
+            ),
+        }
+    return bounded
 
 
 def compile_context_bundle(
@@ -560,9 +622,13 @@ def compile_context_bundle(
     max_sections: int = 8,
     max_chars: int = 6000,
     run_id: str | None = None,
+    known_run_id: str | None = None,
+    known_sections: list[str] | None = None,
+    *,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     try:
-        return compile_context(
+        bundle = compile_context(
             data_dir,
             question,
             risk_level=risk_level,
@@ -570,9 +636,76 @@ def compile_context_bundle(
             max_sections=max_sections,
             max_chars=max_chars,
             run_id=run_id,
+            known_run_id=known_run_id,
+            known_sections=known_sections,
         )
     except (ContextCompilerError, QueryError) as error:
         raise MCPToolError(str(error)) from error
+    if verbose:
+        return bundle
+    source_build = bundle["build"]
+    build_info = {
+        "run_id": source_build["run_id"],
+        "source_fingerprint": source_build["source_fingerprint"],
+        "deployment": _compact_deployment(
+            source_build["deployment"], include_freshness=False
+        ),
+    }
+    if source_build["deployment"].get("build_verified_at"):
+        build_info["verified_at"] = source_build["deployment"]["build_verified_at"]
+    source_selection = bundle["selection"]
+    selection = {
+        "document_count": source_selection["document_count"],
+        "section_count": source_selection["section_count"],
+        "evidence_chars": source_selection["evidence_chars"],
+    }
+    if source_selection.get("omitted"):
+        selection["omitted"] = source_selection["omitted"]
+    if source_selection.get("held_section_count", 0) > 0:
+        selection["held_section_count"] = source_selection["held_section_count"]
+        selection["held_chars_saved"] = source_selection["held_chars_saved"]
+    documents = []
+    for doc in bundle["documents"]:
+        sections = []
+        for sec in doc["sections"]:
+            if sec.get("held"):
+                sections.append(
+                    {
+                        "ordinal": sec["ordinal"],
+                        "heading": sec["heading"],
+                        "held": True,
+                    }
+                )
+            else:
+                sections.append(
+                    {
+                        "ordinal": sec["ordinal"],
+                        "heading": sec["heading"],
+                        "body": sec["body"],
+                    }
+                )
+        documents.append(
+            {
+                "document_id": doc["document_id"],
+                "source_path": doc["source_path"],
+                "title": doc["title"],
+                "document_type": doc["document_type"],
+                "status": doc["status"],
+                "authority": doc["authority"],
+                "sections": sections,
+            }
+        )
+    return {
+        "schema_version": bundle["schema_version"],
+        "compact": True,
+        "bundle_kind": bundle["bundle_kind"],
+        "build": build_info,
+        "trust_policy": bundle["trust_policy"],
+        "live_verification": bundle["live_verification"],
+        "selection": selection,
+        "documents": documents,
+        "warnings": bundle["warnings"],
+    }
 
 
 def _write_principal(config: MCPWriteConfig) -> tuple[str, str]:
@@ -609,7 +742,9 @@ def _publication_status(
             publication = {
                 "state": "active",
                 "run_id": result["run_id"],
-                "deployment": result["deployment"],
+                "deployment": _compact_deployment(
+                    result["deployment"], include_freshness=True
+                ),
             }
         else:
             publication = {
@@ -703,9 +838,11 @@ def create_server(
         title="HomeOps build status",
         annotations=READ_ONLY_ANNOTATIONS,
     )
-    def build_status(run_id: str | None = None) -> dict[str, Any]:
+    def build_status(
+        run_id: str | None = None, verbose: bool = False
+    ) -> dict[str, Any]:
         """Return metadata for the active verified HomeOps build."""
-        return get_build_status(resolved_data_dir, run_id=run_id)
+        return get_build_status(resolved_data_dir, run_id=run_id, verbose=verbose)
 
     @mcp.tool(
         title="Run a stable HomeOps query",
@@ -716,14 +853,21 @@ def create_server(
         params: dict[str, Any] | None = None,
         run_id: str | None = None,
         max_rows: int = 100,
+        verbose: bool = False,
     ) -> dict[str, Any]:
-        """Run one stable read-only HomeOps query against a verified build."""
+        """Run one stable read-only HomeOps query against a verified build.
+
+        The sections query reads an exact note/heading; pass
+        include_body="false" for TOC mode. Set verbose=True for full
+        deployment provenance and the available query list.
+        """
         return run_stable_query(
             resolved_data_dir,
             name,
             params=params,
             run_id=run_id,
             max_rows=max_rows,
+            verbose=verbose,
         )
 
     @mcp.tool(
@@ -737,6 +881,9 @@ def create_server(
         max_sections: int = 8,
         max_chars: int = 6000,
         run_id: str | None = None,
+        known_run_id: str | None = None,
+        known_sections: list[str] | None = None,
+        verbose: bool = False,
     ) -> dict[str, Any]:
         """Compile a deterministic evidence bundle without generating an answer."""
         return compile_context_bundle(
@@ -747,6 +894,9 @@ def create_server(
             max_sections=max_sections,
             max_chars=max_chars,
             run_id=run_id,
+            known_run_id=known_run_id,
+            known_sections=known_sections,
+            verbose=verbose,
         )
 
     if write_config is not None:
